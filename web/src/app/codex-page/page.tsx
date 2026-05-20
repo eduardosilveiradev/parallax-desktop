@@ -149,7 +149,7 @@ export default function ParallaxBrandPage() {
   };
 
   return (
-    <div data-codex-mini-mount="" style={{ width: "100%", height: "100%" }}>
+    <div data-codex-mini-mount="" style={{ width: "100%", height: "100vh" }}>
       {/* Styles to inject raw mockup colors and scroll hides */}
       <style dangerouslySetInnerHTML={{ __html: `
         .codex-mini {
