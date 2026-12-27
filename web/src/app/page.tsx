@@ -59,6 +59,14 @@ type Block =
     | { type: 'thinking', id: string, text: string }
     | { type: 'tool-call', id: string, awaitConfirm?: boolean, awaitUserInput?: boolean, uiHint?: string, call: { id: string, name: string, args: any, status: 'calling' | 'done', result?: any } };
 
+type Mode = 'agent' | 'plan' | 'debug';
+type TodoItem = { id: string, content: string, status: 'pending' | 'completed' };
+type RateLimit = { message: string; untilMs: number; attempt?: number; maxAttempts?: number };
+
+// A chat the agent is still working on. It keeps its own copy of what is shown, so the
+// chat can go on while another thread is open and be picked up where it is.
+type Run = { controller: AbortController, blocks: Block[], todos: TodoItem[], mode: Mode, cwd?: string, rateLimit: RateLimit | null };
+
 const API_URL = "http://localhost:3555";
 
 const getWelcomeMessage = (name: string, overrideHour?: number | null) => {
@@ -192,8 +200,11 @@ export default function Home() {
     const [sessionId, setSessionId] = useState<string | null>(null);
     const [blocks, setBlocks] = useState<Block[]>([]);
     const [input, setInput] = useState("");
-    const [streaming, setStreaming] = useState(false);
-    const abortControllerRef = useRef<AbortController | null>(null);
+    const sessionIdRef = useRef<string | null>(null); // the thread in view
+    const wantedSessionRef = useRef<string | null>(null); // the thread asked for last
+    const runsRef = useRef<Record<string, Run>>({});
+    const [runningSessions, setRunningSessions] = useState<string[]>([]);
+    const streaming = sessionId !== null && runningSessions.includes(sessionId);
     const [availableModels, setAvailableModels] = useState<{ id: string, label: string, provider: string, group: string }[]>([]);
     const [selectedModel, setSelectedModel] = useState<{ id: string, label: string, provider: string }>({
         id: 'gemini:gemini-3-flash-preview',
@@ -202,15 +213,15 @@ export default function Home() {
     });
 
     const [yoloMode, setYoloMode] = useState(false);
-    const [mode, setMode] = useState<'agent' | 'plan' | 'debug'>('agent');
+    const [mode, setMode] = useState<Mode>('agent');
     const [modelSelectorOpen, setModelSelectorOpen] = useState(false);
     const [globalCommandOpen, setGlobalCommandOpen] = useState(false);
     const [slashCommandValue, setSlashCommandValue] = useState("");
     const [availableSessions, setAvailableSessions] = useState<{ id: string, mtime: number, messageCount: number, lastMessage?: string, displayName?: string, threadName?: string, cwd?: string }[]>([]);
     const [isMaximized, setIsMaximized] = useState(false);
     const [sidebarOpen, setSidebarOpen] = useState(true);
-    const [todos, setTodos] = useState<{ id: string, content: string, status: 'pending' | 'completed' }[]>([]);
-    const [rateLimit, setRateLimit] = useState<null | { message: string; untilMs: number; attempt?: number; maxAttempts?: number }>(null);
+    const [todos, setTodos] = useState<TodoItem[]>([]);
+    const [rateLimit, setRateLimit] = useState<RateLimit | null>(null);
     const [rateLimitNow, setRateLimitNow] = useState(0);
     const [currentCwd, setCurrentCwd] = useState<string | null>(null);
     const [username, setUsername] = useState<string>("");
@@ -361,6 +372,8 @@ export default function Home() {
                 const ping = await fetch(`${API_URL}/ping`).then(r => r.json());
 
                 const initialSessionId = urlSession || ping.sessionId;
+                sessionIdRef.current = initialSessionId;
+                wantedSessionRef.current = initialSessionId;
                 setSessionId(initialSessionId);
                 setStatus('connected');
 
@@ -451,22 +464,62 @@ export default function Home() {
         return () => document.removeEventListener('keydown', handler);
     }, []);
 
-    const loadSession = async (id: string) => {
+    // Puts a thread in view. Answers and rate limits belong to one thread, so they don't carry over.
+    const showSession = (id: string) => {
+        sessionIdRef.current = id;
+        wantedSessionRef.current = id;
         setSessionId(id);
-        const hist = await fetch(`${API_URL}/history/${id}`).then(r => r.json());
-        setBlocks(hist.blocks || []);
-        if (hist.mode) setMode(hist.mode);
-        if (hist.todos) setTodos(hist.todos);
-        if (hist.cwd) setCurrentCwd(hist.cwd);
+        setAskAnswers({});
+        setRateLimit(runsRef.current[id]?.rateLimit ?? null);
+    };
+
+    // Changes a thread's chat, and the screen only if that thread is in view.
+    const updateThread = (id: string, patch: Partial<Pick<Run, 'blocks' | 'todos' | 'mode' | 'rateLimit'>>) => {
+        const run = runsRef.current[id];
+        if (run) Object.assign(run, patch);
+        if (sessionIdRef.current !== id) return;
+        if (patch.blocks) setBlocks(patch.blocks);
+        if (patch.todos) setTodos(patch.todos);
+        if (patch.mode) setMode(patch.mode);
+        if (patch.rateLimit) setRateLimit(patch.rateLimit);
+    };
+
+    const endRun = (id: string, run: Run) => {
+        if (runsRef.current[id] !== run) return;
+        delete runsRef.current[id];
+        setRunningSessions(prev => prev.filter(x => x !== id));
+    };
+
+    const loadSession = async (id: string) => {
+        wantedSessionRef.current = id;
+        const run = runsRef.current[id];
+        if (run) {
+            // Still working: show it live, the saved history can be behind.
+            showSession(id);
+            setBlocks(run.blocks);
+            setMode(run.mode);
+            setTodos(run.todos);
+            setCurrentCwd(run.cwd || null);
+        } else {
+            const hist = await fetch(`${API_URL}/history/${id}`).then(r => r.json());
+            if (wantedSessionRef.current !== id) return; // another thread was opened meanwhile
+            showSession(id);
+            setBlocks(hist.blocks || []);
+            if (hist.mode) setMode(hist.mode);
+            if (hist.todos) setTodos(hist.todos);
+            if (hist.cwd) setCurrentCwd(hist.cwd);
+        }
         if (typeof window !== 'undefined') {
             window.history.replaceState(null, '', `?session=${id}`);
         }
+        refreshSessions(); // so a new thread that was left while working is listed
     };
 
     const createNewSession = async (cwd?: string) => {
         const newId = crypto.randomUUID().substring(0, 8);
-        setSessionId(newId);
+        showSession(newId);
         setBlocks([]);
+        setTodos([]);
         setCurrentCwd(cwd || null);
         if (typeof window !== 'undefined') {
             window.history.replaceState(null, '', `?session=${newId}`);
@@ -507,9 +560,10 @@ export default function Home() {
     };
 
     const stopGeneration = () => {
-        abortControllerRef.current?.abort();
-        abortControllerRef.current = null;
-        setStreaming(false);
+        const run = sessionId ? runsRef.current[sessionId] : undefined;
+        if (!sessionId || !run) return;
+        run.controller.abort();
+        endRun(sessionId, run);
     };
 
     const onSubmit = async (overridePrompt?: string) => {
@@ -556,20 +610,26 @@ export default function Home() {
         }
 
         setInput("");
-        setStreaming(true);
 
         const controller = new AbortController();
-        abortControllerRef.current = controller;
-
         const userBlockId = crypto.randomUUID();
-        setBlocks(prev => [...prev, { type: 'user', id: userBlockId, text: displayUserText }]);
+        const run: Run = {
+            controller,
+            blocks: [...blocks, { type: 'user', id: userBlockId, text: displayUserText }],
+            todos,
+            mode,
+            cwd: currentCwd || availableSessions.find(s => s.id === sessionId)?.cwd,
+            rateLimit: null
+        };
+        runsRef.current[sessionId] = run;
+        setRunningSessions(prev => [...prev, sessionId]);
+        setBlocks(run.blocks);
 
         try {
-            const currentSession = availableSessions.find(s => s.id === sessionId);
             const res = await fetch(`${API_URL}/prompt`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ prompt: sendUserText, sessionId, model: selectedModel.id, yolo: yoloMode, mode: mode, cwd: currentCwd || currentSession?.cwd, username }),
+                body: JSON.stringify({ prompt: sendUserText, sessionId, model: selectedModel.id, yolo: yoloMode, mode: mode, cwd: run.cwd, username }),
                 signal: controller.signal
             });
 
@@ -603,82 +663,80 @@ export default function Home() {
 
                 if (events.length > 0) {
                     console.log("Processing batch of SSE events:", events);
-                    setBlocks(prev => {
-                        const newBlocks = [...prev];
+                    const newBlocks = [...run.blocks];
 
-                        for (const data of events) {
-                            if (data.type === 'text-delta') {
-                                const idx = newBlocks.findIndex(b => b.id === data.id);
-                                if (idx >= 0) {
-                                    const b = newBlocks[idx];
-                                    if (b.type === 'assistant') {
-                                        newBlocks[idx] = { ...b, text: b.text + (data.text || '') };
-                                    }
-                                } else {
-                                    newBlocks.push({ type: 'assistant', id: data.id, text: data.text || '' });
+                    for (const data of events) {
+                        if (data.type === 'text-delta') {
+                            const idx = newBlocks.findIndex(b => b.id === data.id);
+                            if (idx >= 0) {
+                                const b = newBlocks[idx];
+                                if (b.type === 'assistant') {
+                                    newBlocks[idx] = { ...b, text: b.text + (data.text || '') };
                                 }
-                            }
-                            else if (data.type === 'thinking-delta') {
-                                const idx = newBlocks.findIndex(b => b.id === data.id);
-                                if (idx >= 0) {
-                                    const b = newBlocks[idx];
-                                    if (b.type === 'thinking') {
-                                        newBlocks[idx] = { ...b, text: b.text + (data.text || '') };
-                                    }
-                                } else {
-                                    newBlocks.push({ type: 'thinking', id: data.id, text: data.text || '' });
-                                }
-                            }
-                            else if (data.type === 'rate-limit') {
-                                const retryAfterSeconds = Number(data.retryAfterSeconds || 10);
-                                const untilMs = Date.now() + retryAfterSeconds * 1000;
-                                setRateLimit({
-                                    message: String(data.message || 'Rate limit exceeded. Retrying soon.'),
-                                    untilMs,
-                                    attempt: data.attempt ? Number(data.attempt) : undefined,
-                                    maxAttempts: data.maxAttempts ? Number(data.maxAttempts) : undefined,
-                                });
-                            }
-                            else if (data.type === 'tool-call') {
-                                newBlocks.push({
-                                    type: 'tool-call',
-                                    id: data.id,
-                                    awaitConfirm: data.awaitConfirm,
-                                    awaitUserInput: data.awaitUserInput,
-                                    uiHint: data.uiHint,
-                                    call: { id: data.id, name: data.name, args: data.input, status: 'calling' }
-                                });
-                            }
-                            else if (data.type === 'tool-result') {
-                                const idx = newBlocks.findIndex(b => b.type === 'tool-call' && (b as any).call.id === data.id);
-                                if (idx >= 0) {
-                                    const callBlock = newBlocks[idx] as any;
-                                    newBlocks[idx] = { ...callBlock, call: { ...callBlock.call, status: 'done', result: data.output } };
-                                }
-                            }
-                            else if (data.type === 'mode-change') {
-                                setMode(data.mode);
-                            }
-                            else if (data.type === 'done') {
-                                if (data.todos) setTodos(data.todos);
-                            }
-                            else if (data.type === 'error') {
-                                const msg = String(data.message || 'Unknown error');
-                                // Heuristic: surface rate-limit errors as a dedicated UI banner
-                                if (msg.includes('429') || msg.toLowerCase().includes('rate limit')) {
-                                    setRateLimit({
-                                        message: msg,
-                                        untilMs: Date.now() + 10000,
-                                    });
-                                } else {
-                                    newBlocks.push({ type: 'assistant', id: crypto.randomUUID(), text: `Error: ${msg}` });
-                                }
+                            } else {
+                                newBlocks.push({ type: 'assistant', id: data.id, text: data.text || '' });
                             }
                         }
+                        else if (data.type === 'thinking-delta') {
+                            const idx = newBlocks.findIndex(b => b.id === data.id);
+                            if (idx >= 0) {
+                                const b = newBlocks[idx];
+                                if (b.type === 'thinking') {
+                                    newBlocks[idx] = { ...b, text: b.text + (data.text || '') };
+                                }
+                            } else {
+                                newBlocks.push({ type: 'thinking', id: data.id, text: data.text || '' });
+                            }
+                        }
+                        else if (data.type === 'rate-limit') {
+                            const retryAfterSeconds = Number(data.retryAfterSeconds || 10);
+                            const untilMs = Date.now() + retryAfterSeconds * 1000;
+                            updateThread(sessionId, { rateLimit: {
+                                message: String(data.message || 'Rate limit exceeded. Retrying soon.'),
+                                untilMs,
+                                attempt: data.attempt ? Number(data.attempt) : undefined,
+                                maxAttempts: data.maxAttempts ? Number(data.maxAttempts) : undefined,
+                            } });
+                        }
+                        else if (data.type === 'tool-call') {
+                            newBlocks.push({
+                                type: 'tool-call',
+                                id: data.id,
+                                awaitConfirm: data.awaitConfirm,
+                                awaitUserInput: data.awaitUserInput,
+                                uiHint: data.uiHint,
+                                call: { id: data.id, name: data.name, args: data.input, status: 'calling' }
+                            });
+                        }
+                        else if (data.type === 'tool-result') {
+                            const idx = newBlocks.findIndex(b => b.type === 'tool-call' && (b as any).call.id === data.id);
+                            if (idx >= 0) {
+                                const callBlock = newBlocks[idx] as any;
+                                newBlocks[idx] = { ...callBlock, call: { ...callBlock.call, status: 'done', result: data.output } };
+                            }
+                        }
+                        else if (data.type === 'mode-change') {
+                            updateThread(sessionId, { mode: data.mode });
+                        }
+                        else if (data.type === 'done') {
+                            if (data.todos) updateThread(sessionId, { todos: data.todos });
+                        }
+                        else if (data.type === 'error') {
+                            const msg = String(data.message || 'Unknown error');
+                            // Heuristic: surface rate-limit errors as a dedicated UI banner
+                            if (msg.includes('429') || msg.toLowerCase().includes('rate limit')) {
+                                updateThread(sessionId, { rateLimit: {
+                                    message: msg,
+                                    untilMs: Date.now() + 10000,
+                                } });
+                            } else {
+                                newBlocks.push({ type: 'assistant', id: crypto.randomUUID(), text: `Error: ${msg}` });
+                            }
+                        }
+                    }
 
-                        console.log("New blocks state:", newBlocks);
-                        return newBlocks;
-                    });
+                    console.log("New blocks state:", newBlocks);
+                    updateThread(sessionId, { blocks: newBlocks });
                 }
             }
         } catch (err: any) {
@@ -688,8 +746,7 @@ export default function Home() {
                 console.error(err);
             }
         } finally {
-            abortControllerRef.current = null;
-            setStreaming(false);
+            endRun(sessionId, run);
             refreshSessions();
         }
     };
@@ -734,15 +791,14 @@ export default function Home() {
         return Object.entries(groups).sort(([a], [b]) => a.localeCompare(b));
     }, [availableSessions]);
 
+    const clearConfirm = (blockId: string) => {
+        if (!sessionId) return;
+        const current = runsRef.current[sessionId]?.blocks ?? blocks;
+        updateThread(sessionId, { blocks: current.map(b => b.id === blockId ? { ...b, awaitConfirm: false } as Block : b) });
+    };
+
     const handleApprove = (blockId: string, callId: string) => {
-        setBlocks(prev => {
-            const next = [...prev];
-            const blockIdx = next.findIndex(x => x.id === blockId);
-            if (blockIdx >= 0) {
-                next[blockIdx] = { ...next[blockIdx], awaitConfirm: false } as any;
-            }
-            return next;
-        });
+        clearConfirm(blockId);
         fetch(`${API_URL}/confirm`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -751,14 +807,7 @@ export default function Home() {
     };
 
     const handleReject = (blockId: string, callId: string) => {
-        setBlocks(prev => {
-            const next = [...prev];
-            const blockIdx = next.findIndex(x => x.id === blockId);
-            if (blockIdx >= 0) {
-                next[blockIdx] = { ...next[blockIdx], awaitConfirm: false } as any;
-            }
-            return next;
-        });
+        clearConfirm(blockId);
         fetch(`${API_URL}/confirm`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -776,7 +825,7 @@ export default function Home() {
             return t;
         });
 
-        setTodos(nextTodos);
+        updateThread(sessionId, { todos: nextTodos });
 
         try {
             await fetch(`${API_URL}/sessions/${sessionId}/todos`, {
