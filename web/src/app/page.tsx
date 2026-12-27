@@ -467,6 +467,7 @@ export default function Home() {
         const newId = crypto.randomUUID().substring(0, 8);
         setSessionId(newId);
         setBlocks([]);
+        setTodos([]);
         setCurrentCwd(cwd || null);
         if (typeof window !== 'undefined') {
             window.history.replaceState(null, '', `?session=${newId}`);
