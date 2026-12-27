@@ -3,6 +3,8 @@
 	"private": true,
 	"scripts": {
 		"dev": "concurrently \"pnpm --filter web dev\" \"pnpm --filter parallax-desktop-shell dev\"",
+		"dev:web": "concurrently --kill-others \"pnpm --filter web dev --hostname 127.0.0.1\" \"pnpm dev:bridge\"",
+		"dev:bridge": "pnpm --filter parallax-desktop-shell dev:bridge",
 		"build": "pnpm --filter web build && pnpm --filter parallax-desktop-shell build"
 	},
 	"dependencies": {

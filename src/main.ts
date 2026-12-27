@@ -2,12 +2,13 @@ import { app, BrowserWindow, ipcMain, dialog, protocol, net } from 'electron';
 import { autoUpdater } from 'electron-updater';
 import * as path from 'path';
 import { pathToFileURL } from 'url';
-import { spawn, ChildProcess } from 'child_process';
+import { spawn } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
+const { createBridge } = require('./bridge.cjs');
 
 const isDev = !app.isPackaged && process.env.FORCE_PROD !== 'true';
-let daemonProcess: ChildProcess | null = null;
+let daemonBridge: ReturnType<typeof createBridge> | null = null;
 
 // Register the app protocol early
 protocol.registerSchemesAsPrivileged([
@@ -17,51 +18,47 @@ protocol.registerSchemesAsPrivileged([
 
 
 async function startDaemon() {
-    const port = 3555;
-    console.log('Starting Parallax daemon...');
-
-    let daemonPath: string;
-    let args: string[];
-
-    if (isDev) {
-        // In dev, we can point to the sibling repo or use tsx
-        daemonPath = 'npx';
-        args = ['-y', 'tsx', path.join(app.getAppPath(), '../../parallax-cli/src/server.ts')];
-    } else {
-        // In production, we'll use the compiled JS
-        // We'll place it in the resources folder
-        daemonPath = process.execPath; 
-        const bundledServerPath = path.join(process.resourcesPath, 'daemon/dist/server.js');
-        args = [bundledServerPath];
-    }
-
-    console.log(`Spawning daemon at ${daemonPath} with args ${args.join(' ')}`);
-
-    const logDir = path.join(os.homedir(), '.parallax');
-    if (!fs.existsSync(logDir)) {
+    if (!isDev) {
+        // Packaged releases continue to use the existing bundled daemon.
+        const logDir = path.join(os.homedir(), '.parallax');
         fs.mkdirSync(logDir, { recursive: true });
-    }
-    const logFile = path.join(logDir, 'daemon.log');
-    const out = fs.openSync(logFile, 'a');
-
-    daemonProcess = spawn(daemonPath, args, {
-        shell: true,
-        stdio: ['ignore', out, out],
-        windowsHide: true,
-        env: { 
-            ...process.env, 
-            PORT: port.toString(),
-            ELECTRON_RUN_AS_NODE: isDev ? undefined : '1'
+        const log = fs.openSync(path.join(logDir, 'daemon.log'), 'a');
+        const child = spawn(process.execPath, [path.join(process.resourcesPath, 'daemon/dist/server.js')], {
+            windowsHide: true, detached: process.platform !== 'win32', stdio: ['ignore', log, log],
+            env: { ...process.env, PORT: '3555', ELECTRON_RUN_AS_NODE: '1' },
+        });
+        fs.closeSync(log);
+        let spawnError: Error | null = null;
+        child.on('error', error => { spawnError = error; });
+        daemonBridge = { close: async () => {
+            if (child.exitCode !== null || !child.pid) return;
+            if (process.platform === 'win32') spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true });
+            else { try { process.kill(-child.pid, 'SIGTERM'); } catch {} }
+        } };
+        const started = Date.now();
+        while (Date.now() - started < 30000) {
+            if (spawnError) throw spawnError;
+            if (child.exitCode !== null) throw new Error('The bundled Parallax daemon stopped. Check ~/.parallax/daemon.log.');
+            try {
+                const response = await net.fetch('http://localhost:3555/ping', { signal: AbortSignal.timeout(1000) });
+                if (response.ok) return;
+            } catch { /* Wait for the bundled server to bind its port. */ }
+            await new Promise(resolve => setTimeout(resolve, 150));
         }
-    });
-
-    daemonProcess.on('error', (err) => {
-        console.error('Failed to start daemon:', err);
-    });
-
-    daemonProcess.on('exit', (code) => {
-        console.log(`Daemon exited with code ${code}`);
-    });
+        throw new Error('The bundled Parallax daemon did not start within 30 seconds. Check ~/.parallax/daemon.log.');
+    }
+    // Browser-only testing can start the same bridge with `pnpm dev:bridge`.
+    if (process.env.PARALLAX_EXTERNAL_BRIDGE === '1') {
+        const response = await net.fetch('http://localhost:3555/ping', {
+            headers: { Origin: 'http://localhost:3000' }, signal: AbortSignal.timeout(30000),
+        });
+        if (!response.ok || (await response.json()).provider !== 'codex') {
+            throw new Error('Start the Codex desktop bridge before launching with PARALLAX_EXTERNAL_BRIDGE=1.');
+        }
+        return;
+    }
+    daemonBridge = createBridge({ root: process.env.PARALLAX_WORKSPACE || process.cwd() });
+    await daemonBridge.listen(3555);
 }
 
 let mainWindow: BrowserWindow | null = null;
@@ -92,19 +89,6 @@ function createWindow() {
     });
 }
 
-async function waitForDaemon(port: number) {
-    const url = `http://localhost:${port}/ping`;
-    while (true) {
-        try {
-            const resp = await net.fetch(url);
-            if (resp.ok) return;
-        } catch (e) {
-            // Ignore errors while waiting
-        }
-        await new Promise(r => setTimeout(r, 200));
-    }
-}
-
 app.whenReady().then(async () => {
     // 1. Create window and show "Starting Engine" screen
     createWindow();
@@ -114,11 +98,13 @@ app.whenReady().then(async () => {
     mainWindow?.loadFile(path.join(prenextDir, 'starting.html'));
 
     // 2. Start the daemon server
-    void startDaemon();
-
-    // 3. Wait for daemon to be ready (polled via /ping)
-    await waitForDaemon(3555);
-    await new Promise(r => setTimeout(r, 500)); // Small buffer for stability
+    try {
+        await startDaemon();
+    } catch (error) {
+        dialog.showErrorBox('Parallax could not start', error instanceof Error ? error.message : String(error));
+        app.quit();
+        return;
+    }
     console.log('Daemon is ready, transitioning to Next.js splash...');
 
     // 4. Handle the app protocol for static files
@@ -161,39 +147,28 @@ app.whenReady().then(async () => {
     });
 });
 
-function killDaemon() {
-    if (daemonProcess && daemonProcess.pid) {
-        const pid = daemonProcess.pid;
-        if (process.platform === 'win32') {
-            import('child_process').then(({ exec }) => {
-                exec(`taskkill /pid ${pid} /T /F`, () => {});
-            });
-        } else {
-            daemonProcess.kill();
-        }
-        daemonProcess = null;
-    }
-}
-
 app.on('window-all-closed', () => {
     if (process.platform !== 'darwin') {
-        killDaemon();
         app.quit();
     }
 });
 
-app.on('will-quit', () => {
-    killDaemon();
+let closingBridge = false;
+app.on('before-quit', (event) => {
+    if (!daemonBridge || closingBridge) return;
+    event.preventDefault();
+    closingBridge = true;
+    const bridge = daemonBridge;
+    daemonBridge = null;
+    void bridge.close().finally(() => app.quit());
 });
 
 process.on('SIGINT', () => {
-    killDaemon();
-    process.exit(0);
+    app.quit();
 });
 
 process.on('SIGTERM', () => {
-    killDaemon();
-    process.exit(0);
+    app.quit();
 });
 
 // Basic IPC for window controls (since it's frameless, we need minimize/maximize/close)
