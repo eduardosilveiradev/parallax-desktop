@@ -198,7 +198,7 @@ export function getToolLabel(name: string, args: any, status: 'calling' | 'done'
         case 'SearchWeb':
             return isDone ? `Searched web for "${args?.query}"` : `Searching web for "${args?.query}"`;
         case 'ReadUrlContent':
-            return isDone ? `Read ${args?.Url}` : `Reading ${args?.Url}`;
+            return isDone ? `Read ${args?.url}` : `Reading ${args?.url}`;
         case 'ReadClipboard':
             return isDone ? `Read clipboard` : `Reading clipboard`;
         case 'WriteClipboard':
@@ -287,7 +287,9 @@ export type ToolInputProps = ComponentProps<"div"> & {
 export const ToolInput = ({ className, input, name, ...props }: ToolInputProps) => {
     if (!input || typeof input !== 'object') return null;
 
-    const entries = Object.entries(input).filter(([k]) => !['ReplacementChunks', 'TargetContent', 'ReplacementContent'].includes(k));
+    // An edit shows these as a diff. Any other tool shows all it was given, because the user approves what is on the card.
+    const isEdit = /^(multi)?replacefilecontent$/i.test(name ?? '');
+    const entries = Object.entries(input).filter(([k]) => !isEdit || !['ReplacementChunks', 'TargetContent', 'ReplacementContent', 'AllowMultiple'].includes(k));
     if (entries.length === 0) return null;
 
     const allSimple = entries.every(([_, v]) => (typeof v === 'string' && !v.includes('\n') && v.length < 50) || typeof v === 'number' || typeof v === 'boolean');
@@ -297,7 +299,7 @@ export const ToolInput = ({ className, input, name, ...props }: ToolInputProps) 
             <div className={cn("flex flex-wrap gap-2 pt-2", className)} {...props}>
                 {entries.map(([key, value]) => (
                     <div key={key} className="flex items-center rounded-full bg-white/5 border border-border/20 px-3 py-1 text-xs text-muted-foreground">
-                        {String(value)}
+                        {typeof value === 'boolean' ? `${key}: ${value}` : String(value)}
                     </div>
                 ))}
             </div>
