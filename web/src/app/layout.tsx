@@ -21,9 +21,9 @@ export default function RootLayout({
     return (
         <html lang="en" className={cn("font-sans", geist.variable, geistMono.variable)} suppressHydrationWarning>
             <body>
-                <ThemeProvider attribute="class" defaultTheme="system" enableSystem disableTransitionOnChange>
+                <ThemeProvider attribute="class" forcedTheme="dark" disableTransitionOnChange>
                     {children}
-                    <Toaster position="top-right" expand={false} richColors closeButton />
+                    <Toaster theme="dark" position="top-right" expand={false} richColors closeButton />
                 </ThemeProvider>
             </body>
         </html>
