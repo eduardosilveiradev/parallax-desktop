@@ -60,6 +60,7 @@ type Block =
     | { type: 'tool-call', id: string, awaitConfirm?: boolean, awaitUserInput?: boolean, uiHint?: string, call: { id: string, name: string, args: any, status: 'calling' | 'done', result?: any } };
 
 const API_URL = "http://localhost:3555";
+const CODEX_MODEL = { id: 'codex:default', label: 'Codex default', provider: 'openai' };
 
 const getWelcomeMessage = (name: string, overrideHour?: number | null) => {
     const hour = overrideHour !== undefined && overrideHour !== null ? overrideHour : new Date().getHours();
@@ -195,13 +196,8 @@ export default function Home() {
     const [streaming, setStreaming] = useState(false);
     const abortControllerRef = useRef<AbortController | null>(null);
     const [availableModels, setAvailableModels] = useState<{ id: string, label: string, provider: string, group: string }[]>([]);
-    const [selectedModel, setSelectedModel] = useState<{ id: string, label: string, provider: string }>({
-        id: 'gemini:gemini-3-flash-preview',
-        label: 'Gemini 3 Flash',
-        provider: 'google'
-    });
+    const [selectedModel, setSelectedModel] = useState(CODEX_MODEL);
 
-    const [yoloMode, setYoloMode] = useState(false);
     const [mode, setMode] = useState<'agent' | 'plan' | 'debug'>('agent');
     const [modelSelectorOpen, setModelSelectorOpen] = useState(false);
     const [globalCommandOpen, setGlobalCommandOpen] = useState(false);
@@ -219,13 +215,10 @@ export default function Home() {
     const welcomeMessage = useMemo(() => getWelcomeMessage(username, spoofHour), [username, greetingSeed, spoofHour]);
     const [settingsOpen, setSettingsOpen] = useState(false);
     const [settingsModelSelectorOpen, setSettingsModelSelectorOpen] = useState(false);
-    const [defaultModel, setDefaultModel] = useState<{ id: string, label: string, provider: string }>({
-        id: 'gemini:gemini-3-flash-preview',
-        label: 'Gemini 3 Flash',
-        provider: 'google'
-    });
+    const [defaultModel, setDefaultModel] = useState(CODEX_MODEL);
     const [hiddenProviders, setHiddenProviders] = useState<string[]>([]);
     const [openingFolder, setOpeningFolder] = useState(false);
+    const [connectionError, setConnectionError] = useState('');
 
     // New states and memos for layout & diffs
     const [diffPanelOpen, setDiffPanelOpen] = useState(false);
@@ -281,6 +274,7 @@ export default function Home() {
 
 
     useEffect(() => {
+        if (window.innerWidth < 768) setSidebarOpen(false);
         const storedName = localStorage.getItem("parallax-username");
         if (storedName) setUsername(storedName);
 
@@ -288,8 +282,10 @@ export default function Home() {
         if (storedModel) {
             try {
                 const parsed = JSON.parse(storedModel);
-                setDefaultModel(parsed);
-                setSelectedModel(parsed);
+                if (parsed.id?.startsWith('codex:')) {
+                    setDefaultModel(parsed);
+                    setSelectedModel(parsed);
+                }
             } catch (e) { }
         }
 
@@ -358,17 +354,21 @@ export default function Home() {
             try {
                 const params = new URLSearchParams(window.location.search);
                 const urlSession = params.get('session');
-                const ping = await fetch(`${API_URL}/ping`).then(r => r.json());
+                const pingResponse = await fetch(`${API_URL}/ping`);
+                const ping = await pingResponse.json();
+                if (!pingResponse.ok) throw new Error(ping.error || 'The desktop bridge could not start.');
+                setCurrentCwd(ping.cwd || null);
 
                 const initialSessionId = urlSession || ping.sessionId;
                 setSessionId(initialSessionId);
-                setStatus('connected');
 
                 if (typeof window !== 'undefined') {
                     window.history.replaceState(null, '', `?session=${initialSessionId}`);
                 }
 
                 const hist = await fetch(`${API_URL}/history/${initialSessionId}`).then(r => r.json());
+                if (hist.error) throw new Error(hist.error);
+                if (hist.cwd) setCurrentCwd(hist.cwd);
                 if (hist.blocks) {
                     setBlocks(hist.blocks);
                 }
@@ -380,41 +380,18 @@ export default function Home() {
                 }
 
                 try {
-                    const [models, modelsDevRes] = await Promise.all([
-                        fetch(`${API_URL}/models`).then(r => r.json()),
-                        fetch('https://models.dev/api.json').then(r => r.json()).catch(e => {
-                            console.warn("Failed to fetch models.dev data", e);
-                            return {};
-                        })
-                    ]);
-
-                    const modelsDevIndex: Record<string, string> = {};
-                    if (modelsDevRes) {
-                        for (const provider of Object.values<any>(modelsDevRes)) {
-                            if (provider?.models) {
-                                for (const [modelId, modelData] of Object.entries<any>(provider.models)) {
-                                    if (modelData?.name) {
-                                        modelsDevIndex[modelId.toLowerCase()] = modelData.name;
-                                    }
-                                }
-                            }
-                        }
-                    }
-
+                    const response = await fetch(`${API_URL}/models`);
+                    if (!response.ok) throw new Error('Could not load Codex models.');
+                    const models = await response.json();
                     if (Array.isArray(models)) {
-                        const augmentedModels = models.map(m => {
-                            const rawId = m.id.split(':').slice(1).join(':');
-                            const niceName = modelsDevIndex[rawId.toLowerCase()];
-                            return {
-                                ...m,
-                                label: niceName || m.label
-                            };
-                        });
-
-                        setAvailableModels(augmentedModels);
-                        if (augmentedModels.length > 0 && !augmentedModels.find(m => m.id === selectedModel.id)) {
-                            const first = augmentedModels[0];
-                            setSelectedModel({ id: first.id, label: first.label, provider: first.id.split(':')[0] });
+                        setAvailableModels(models);
+                        const saved = localStorage.getItem('parallax-default-model');
+                        let preferred = CODEX_MODEL.id;
+                        try { preferred = saved ? JSON.parse(saved).id : preferred; } catch {}
+                        const initialModel = models.find(m => m.id === preferred) || models[0];
+                        if (initialModel) {
+                            setSelectedModel(initialModel);
+                            setDefaultModel(initialModel);
                         }
                     }
                 } catch (e) {
@@ -422,8 +399,10 @@ export default function Home() {
                 }
 
                 await refreshSessions();
+                setStatus('connected');
 
             } catch (e) {
+                setConnectionError(e instanceof Error ? e.message : 'Could not connect to the desktop bridge.');
                 setStatus('error');
             }
         }
@@ -432,7 +411,7 @@ export default function Home() {
 
     useEffect(() => {
         const handler = (e: KeyboardEvent) => {
-            // Use Alt+M for Mode and Alt+Y for YOLO to preserve Tab accessibility
+            // Preserve Tab for keyboard navigation.
             if (e.altKey && e.key.toLowerCase() === 'm') {
                 e.preventDefault();
                 setMode(m => {
@@ -442,48 +421,65 @@ export default function Home() {
                     return "agent";
                 });
             }
-            if (e.altKey && e.key.toLowerCase() === 'y') {
-                e.preventDefault();
-                setYoloMode(v => !v);
-            }
+
         };
         document.addEventListener('keydown', handler);
         return () => document.removeEventListener('keydown', handler);
     }, []);
 
     const loadSession = async (id: string) => {
-        setSessionId(id);
-        const hist = await fetch(`${API_URL}/history/${id}`).then(r => r.json());
-        setBlocks(hist.blocks || []);
-        if (hist.mode) setMode(hist.mode);
-        if (hist.todos) setTodos(hist.todos);
-        if (hist.cwd) setCurrentCwd(hist.cwd);
-        if (typeof window !== 'undefined') {
+        if (streaming) return;
+        try {
+            const response = await fetch(`${API_URL}/history/${id}`);
+            const hist = await response.json();
+            if (!response.ok) throw new Error(hist.error || 'Could not load this thread.');
+            setSessionId(id);
+            setBlocks(hist.blocks || []);
+            setMode(hist.mode || 'agent');
+            setTodos(hist.todos || []);
+            setCurrentCwd(hist.cwd || null);
             window.history.replaceState(null, '', `?session=${id}`);
+            if (window.innerWidth < 768) setSidebarOpen(false);
+        } catch (e) {
+            toast.error(e instanceof Error ? e.message : 'Could not load this thread.');
         }
     };
 
     const createNewSession = async (cwd?: string) => {
-        const newId = crypto.randomUUID().substring(0, 8);
-        setSessionId(newId);
-        setBlocks([]);
-        setCurrentCwd(cwd || null);
-        if (typeof window !== 'undefined') {
-            window.history.replaceState(null, '', `?session=${newId}`);
+        if (streaming) return;
+        try {
+            const response = await fetch(`${API_URL}/sessions`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ cwd: typeof cwd === 'string' ? cwd : currentCwd || undefined })
+            });
+            const session = await response.json();
+            if (!response.ok) throw new Error(session.error || 'Could not create a thread.');
+            setSessionId(session.sessionId);
+            setBlocks([]);
+            setTodos([]);
+            setCurrentCwd(session.cwd || null);
+            window.history.replaceState(null, '', `?session=${session.sessionId}`);
+            await refreshSessions();
+            if (window.innerWidth < 768) setSidebarOpen(false);
+        } catch (e) {
+            toast.error(e instanceof Error ? e.message : 'Could not create a thread.');
         }
-        await refreshSessions();
     };
 
     const handleSelectDirectory = async () => {
         const promise = (window as any).electronAPI?.selectDirectory() as Promise<string | null> | undefined;
-        if (!promise) return;
+        if (!promise) {
+            const dir = window.prompt('Workspace folder (absolute path)', currentCwd || '');
+            if (dir?.trim()) await createNewSession(dir.trim());
+            return;
+        }
         setOpeningFolder(true);
         toast.promise(promise, {
             loading: 'Opening directory...',
             success: (dir: string | null) => {
                 if (dir) {
-                    setCurrentCwd(dir);
-                    createNewSession(dir);
+                    void createNewSession(dir);
                     return `Opened ${dir.split(/[\\/]/).pop()}`;
                 }
                 return 'Cancelled directory selection';
@@ -494,22 +490,26 @@ export default function Home() {
     };
 
     const deleteSession = async (id: string) => {
-        setAvailableSessions(prev => prev.filter(s => s.id !== id));
+        if (streaming || !window.confirm('Delete this thread and its saved messages?')) return;
         try {
-            await fetch(`${API_URL}/sessions/${id}`, { method: 'DELETE' });
+            const response = await fetch(`${API_URL}/sessions/${id}`, { method: 'DELETE' });
+            if (!response.ok) throw new Error('Could not delete this thread.');
             if (sessionId === id) {
                 createNewSession();
             }
             await refreshSessions();
         } catch (e) {
-            console.error("Failed to delete session", e);
+            toast.error("Could not delete this thread. Try again.");
         }
     };
 
     const stopGeneration = () => {
-        abortControllerRef.current?.abort();
-        abortControllerRef.current = null;
-        setStreaming(false);
+        // Keep the composer locked until the stream acknowledges cancellation.
+        void fetch(`${API_URL}/cancel`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ sessionId })
+        }).catch(() => abortControllerRef.current?.abort());
     };
 
     const onSubmit = async (overridePrompt?: string) => {
@@ -544,7 +544,7 @@ export default function Home() {
             const objective = prompt.slice(9).trim();
             displayUserText = `/parallax ${objective}`;
             sendUserText = `CRITICAL INSTRUCTION: You are the Master Coordinator Agent. Your objective is: "${objective}".\nYou MUST NOT perform simple implementations directly. Instead, break this objective down into smaller tasks and use your \`subagent\` tool to spawn smaller execution agents to perform each sub-task. You MUST spawn all independent subagents concurrently in a SINGLE turn using parallel tool calls. Do not wait for one to finish before starting another unless they have strict dependencies. Coordinate their results and compile the complete solution.`;
-            setSelectedModel({ id: 'gemini:gemini-3.1-pro-preview', label: 'Gemini 3.1 Pro', provider: 'google' });
+
         } else if (cmd === '/skills' || cmd === '/skills-install') {
             sendUserText = `CRITICAL INSTRUCTION: List the available skills and ask me which one to install using the skill command.`;
         } else if (cmd === '/mode') {
@@ -569,11 +569,15 @@ export default function Home() {
             const res = await fetch(`${API_URL}/prompt`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ prompt: sendUserText, sessionId, model: selectedModel.id, yolo: yoloMode, mode: mode, cwd: currentCwd || currentSession?.cwd, username }),
+                body: JSON.stringify({ prompt: sendUserText, sessionId, model: selectedModel.id, mode: mode, cwd: currentCwd || currentSession?.cwd, username }),
                 signal: controller.signal
             });
 
-            if (!res.ok || !res.body) throw new Error("Stream failed");
+            if (!res.ok) {
+                const failure = await res.json().catch(() => ({}));
+                throw new Error(failure.error || 'Could not send this message. Try again.');
+            }
+            if (!res.body) throw new Error('The response stream is unavailable. Try again.');
 
             const reader = res.body.getReader();
             const decoder = new TextDecoder();
@@ -660,6 +664,14 @@ export default function Home() {
                                 setMode(data.mode);
                             }
                             else if (data.type === 'done') {
+                                if (data.cancelled) {
+                                    for (let i = 0; i < newBlocks.length; i++) {
+                                        const block = newBlocks[i];
+                                        if (block.type === 'tool-call' && block.call.status === 'calling') {
+                                            newBlocks[i] = { ...block, awaitConfirm: false, call: { ...block.call, status: 'done', result: 'Cancelled before completion.' } };
+                                        }
+                                    }
+                                }
                                 if (data.todos) setTodos(data.todos);
                             }
                             else if (data.type === 'error') {
@@ -686,6 +698,7 @@ export default function Home() {
                 console.log('Stream aborted by user');
             } else {
                 console.error(err);
+                toast.error(err instanceof Error ? err.message : 'Could not send this message. Try again.');
             }
         } finally {
             abortControllerRef.current = null;
@@ -734,37 +747,22 @@ export default function Home() {
         return Object.entries(groups).sort(([a], [b]) => a.localeCompare(b));
     }, [availableSessions]);
 
-    const handleApprove = (blockId: string, callId: string) => {
-        setBlocks(prev => {
-            const next = [...prev];
-            const blockIdx = next.findIndex(x => x.id === blockId);
-            if (blockIdx >= 0) {
-                next[blockIdx] = { ...next[blockIdx], awaitConfirm: false } as any;
-            }
-            return next;
-        });
-        fetch(`${API_URL}/confirm`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ toolCallId: callId, approve: true })
-        });
+    const confirmTool = async (blockId: string, callId: string, approve: boolean) => {
+        try {
+            const response = await fetch(`${API_URL}/confirm`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ sessionId, toolCallId: callId, approve })
+            });
+            if (!response.ok) throw new Error('Could not send your tool decision. Try again.');
+            setBlocks(prev => prev.map(block => block.id === blockId
+                ? { ...block, awaitConfirm: false } : block));
+        } catch (e) {
+            toast.error(e instanceof Error ? e.message : 'Could not send your tool decision.');
+        }
     };
-
-    const handleReject = (blockId: string, callId: string) => {
-        setBlocks(prev => {
-            const next = [...prev];
-            const blockIdx = next.findIndex(x => x.id === blockId);
-            if (blockIdx >= 0) {
-                next[blockIdx] = { ...next[blockIdx], awaitConfirm: false } as any;
-            }
-            return next;
-        });
-        fetch(`${API_URL}/confirm`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ toolCallId: callId, approve: false })
-        });
-    };
+    const handleApprove = (blockId: string, callId: string) => void confirmTool(blockId, callId, true);
+    const handleReject = (blockId: string, callId: string) => void confirmTool(blockId, callId, false);
 
     const handleToggleTodo = async (id: string) => {
         if (!sessionId) return;
@@ -792,7 +790,7 @@ export default function Home() {
 
     if (status === 'connecting') {
         return (
-            <main className="flex min-h-screen flex-col items-center justify-center p-24 bg-background">
+            <main className="flex min-h-dvh flex-col items-center justify-center p-6 bg-background">
                 <div className="flex flex-col items-center gap-4 text-muted-foreground">
                     <Shimmer>Connecting to Parallax server...</Shimmer>
                 </div>
@@ -802,21 +800,22 @@ export default function Home() {
 
     if (status === 'error') {
         return (
-            <main className="flex min-h-screen flex-col items-center justify-center p-24 bg-background">
+            <main className="flex min-h-dvh flex-col items-center justify-center p-6 bg-background">
                 <div className="flex flex-col items-center gap-4 text-destructive">
                     <Warning weight="duotone" className="w-12 h-12" />
-                    <p className="text-sm mb-4">Parallax server unreachable</p>
+                    <h1 className="text-lg font-semibold">Could not connect to Parallax</h1>
                     <div className="bg-destructive/10 text-destructive p-4 border border-destructive/20 rounded-md text-sm text-center max-w-md">
-                        Parallax Desktop relies on Parallax server running on port 3555. The server is offline.
-                        <p className="text-xs mt-2">You can start the server by running <code className="font-mono bg-black/50 px-1 py-0.5 rounded">parallax serve</code> in the project root.</p>
+                        <p>{connectionError}</p>
+                        <p className="text-sm mt-2">Start the desktop bridge with <code className="font-mono">pnpm dev:bridge</code> from the desktop checkout, then retry.</p>
                     </div>
+                    <Button onClick={() => window.location.reload()}>Retry connection</Button>
                 </div>
             </main>
         );
     }
 
     return (
-        <main className="flex min-h-screen flex-col bg-background text-foreground h-screen overflow-hidden codex-mini dark">
+        <main className="flex min-h-dvh flex-col bg-background text-foreground h-dvh overflow-hidden codex-mini dark">
             <style dangerouslySetInnerHTML={{ __html: `
                 .codex-mini {
                   --sidebar: #131116;
@@ -834,6 +833,14 @@ export default function Home() {
                 .codex-mini .bg-mac-dot-yellow { background-color: #ffbd2e; }
                 .codex-mini .bg-mac-dot-green { background-color: #27c93f; }
                 
+                .codex-mini button:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+                .codex-mini [data-slot="input-group"] { min-width: 0; }
+                @media (max-width: 767px) {
+                    .codex-mini textarea { font-size: 16px; }
+                }
+                @media (prefers-reduced-motion: reduce) {
+                    .codex-mini *, .codex-mini *::before, .codex-mini *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+                }
                 .no-scrollbar::-webkit-scrollbar { display: none; }
                 .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
             `}} />
@@ -844,10 +851,10 @@ export default function Home() {
                 </div>
             </div> : null}
 
-            <div className="flex-1 flex overflow-hidden">
+            <div className="flex-1 flex overflow-hidden w-full max-w-[1600px] mx-auto relative">
                 {/* Sidebar */}
                 {sidebarOpen && (
-                    <aside className="shrink-0 overflow-hidden border-r border-sidebar-border bg-sidebar backdrop-blur-xl transition-[width,opacity,transform,padding] duration-200 ease-out flex flex-col h-full py-1.5 opacity-100 translate-x-0 w-64 px-2">
+                    <aside className="absolute inset-y-0 left-0 z-40 md:relative shrink-0 overflow-hidden border-r border-sidebar-border bg-sidebar backdrop-blur-xl transition-[width,opacity,transform,padding] duration-200 ease-out flex flex-col h-full py-1.5 opacity-100 translate-x-0 w-64 px-2">
                         {/* Sidebar Controls Header */}
                         <div className="mb-2 flex items-center justify-between shrink-0">
                           <div className="flex items-center gap-1.5 pl-1">
@@ -915,7 +922,7 @@ export default function Home() {
                                     <span className="text-foreground/55">
                                       <Folder weight="bold" className="w-3.5 h-3.5 text-muted-foreground" />
                                     </span>
-                                    <span className="truncate flex-1 text-left text-xs font-semibold text-muted-foreground">{folderName}</span>
+                                    <span className="truncate flex-1 text-left text-xs font-semibold text-muted-foreground" title={folder}>{folderName}</span>
                                     <span className="text-foreground/55">
                                       <svg 
                                         width="12" height="12" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg" 
@@ -940,6 +947,8 @@ export default function Home() {
                                             )}
                                           >
                                             <button 
+                                              disabled={streaming}
+                                              title={session.threadName || session.displayName || session.id}
                                               onClick={() => loadSession(session.id)}
                                               className="inline-flex h-7 items-center whitespace-nowrap text-xs transition-colors outline-none flex-1 justify-start gap-2 text-foreground/80 hover:text-foreground/80 relative font-normal truncate"
                                               type="button"
@@ -956,7 +965,7 @@ export default function Home() {
                                                 e.stopPropagation();
                                                 deleteSession(session.id);
                                               }}
-                                              className="opacity-0 group-hover:opacity-100 text-muted-foreground hover:text-destructive transition-all focus:outline-none rounded shrink-0"
+                                              className="md:opacity-0 group-hover:opacity-100 focus-visible:opacity-100 text-muted-foreground hover:text-destructive transition-all focus:outline-none rounded shrink-0"
                                               title="Delete Session"
                                             >
                                               <Trash weight="fill" className="w-3 h-3" />
@@ -989,7 +998,7 @@ export default function Home() {
                 {/* MAIN CONTAINER */}
                 <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background">
                     {/* Dynamic Header */}
-                    <header className="flex items-center justify-between px-4 py-2 border-b border-border shrink-0 bg-background [-webkit-app-region:drag]">
+                    <header className="flex items-center justify-between gap-2 px-3 md:px-4 py-2 border-b border-border shrink-0 bg-background [-webkit-app-region:drag]">
                         <div className="flex min-w-0 items-center gap-3 [-webkit-app-region:no-drag]">
                             {!sidebarOpen && (
                               <button 
@@ -1001,17 +1010,17 @@ export default function Home() {
                               </button>
                             )}
                             <div className="flex items-center gap-2 text-sm font-semibold select-none min-w-0">
-                                <span className="text-foreground/70 truncate max-w-40">
+                                <span className="text-foreground/70 truncate max-w-24 md:max-w-40" title={availableSessions.find(s => s.id === sessionId)?.threadName}>
                                     {availableSessions.find(s => s.id === sessionId)?.threadName || 'New Session'}
                                 </span>
                                 <svg width="16" height="16" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg" className="h-3.5 w-3.5 text-foreground/45 shrink-0"><path d="M13.2943 7.46565H2.70527V10.1602C2.70527 10.7003 2.70571 11.075 2.72949 11.3664C2.7528 11.6517 2.79576 11.8128 2.85684 11.9328L2.91074 12.0289C3.04475 12.2475 3.23727 12.4259 3.46699 12.543L3.56543 12.5852C3.6747 12.6243 3.81909 12.6528 4.0334 12.6703C4.3248 12.6941 4.69956 12.6946 5.23965 12.6946H10.76C11.3001 12.6946 11.6748 12.6941 11.9662 12.6703C12.2515 12.647 12.4126 12.6041 12.5326 12.543L12.6287 12.4891C12.8473 12.3551 13.0257 12.1626 13.1428 11.9328L13.185 11.8344C13.2241 11.7251 13.2526 11.5807 13.2701 11.3664C13.2939 11.075 13.2943 10.7003 13.2943 10.1602V7.46565ZM14.3053 10.1602C14.3053 10.6838 14.3059 11.1071 14.2779 11.4492C14.253 11.7538 14.2032 12.028 14.0936 12.2836L14.0428 12.3922C13.841 12.7882 13.5344 13.1197 13.1576 13.3508L12.992 13.443C12.7057 13.5889 12.3971 13.6497 12.049 13.6782C11.7069 13.7061 11.2836 13.7055 10.76 13.7055H5.23965C4.71601 13.7055 4.29274 13.7061 3.95059 13.6782C3.64602 13.6533 3.37185 13.6035 3.11621 13.4938L3.00762 13.443C2.61167 13.2412 2.2801 12.9346 2.04902 12.5578L1.95684 12.3922C1.81096 12.1059 1.75012 11.7973 1.72168 11.4492C1.69373 11.1071 1.69434 10.6838 1.69434 10.1602V5.83987C1.69434 5.31623 1.69373 4.89296 1.72168 4.55081C1.75012 4.20277 1.81096 3.89414 1.95684 3.60784L2.04902 3.44221C2.2801 3.06546 2.61167 2.75886 3.00762 2.55706L3.11621 2.50628C3.37185 2.39659 3.64602 2.34679 3.95059 2.3219C4.29274 2.29395 4.71601 2.29456 5.23965 2.29456H5.7959C5.91081 2.29456 5.98954 2.29448 6.06699 2.29924L6.26777 2.32034C6.73181 2.38832 7.16785 2.59068 7.52012 2.90471L7.71465 3.09456C7.80417 3.18485 7.83455 3.21451 7.86387 3.24065L7.95371 3.31487C8.17119 3.47832 8.43283 3.57536 8.70606 3.59221L8.91543 3.59456H10.76C11.2836 3.59456 11.7069 3.59395 12.049 3.6219C12.3971 3.65034 12.7057 3.71118 12.992 3.85706L13.1576 3.94924C13.5344 4.18032 13.841 4.51189 14.0428 4.90784L14.0936 5.01643C14.2032 5.27207 14.253 5.54624 14.2779 5.85081C14.3059 6.19296 14.3053 6.61623 14.3053 7.13987V10.1602ZM2.70527 6.45471H13.2912C13.2882 6.25215 13.2822 6.08207 13.2701 5.93362C13.2526 5.71931 13.2241 5.57492 13.185 5.46565L13.1428 5.36721C13.0257 5.13749 12.8473 4.94497 12.6287 4.81096L12.5326 4.75706C12.4126 4.69598 12.2515 4.65302 11.9662 4.62971C11.6748 4.60593 11.3001 4.60549 10.76 4.60549H8.91543L8.64356 4.60081C8.17248 4.57175 7.72169 4.40518 7.34668 4.12346L7.19121 3.99534C7.13319 3.94361 7.07778 3.88729 6.99668 3.80549L6.84746 3.6594C6.64314 3.47725 6.39007 3.3597 6.1209 3.32034L6.00527 3.30784C5.96603 3.30542 5.92325 3.30549 5.7959 3.30549H5.23965C4.69956 3.30549 4.3248 3.30593 4.0334 3.32971C3.81909 3.34722 3.6747 3.37575 3.56543 3.41487L3.46699 3.45706C3.23727 3.57411 3.04475 3.75251 2.91074 3.97112L2.85684 4.06721C2.79576 4.18726 2.7528 4.34837 2.72949 4.63362C2.70527 4.92502 2.70527 5.29978 2.70527 5.83987V6.45471Z" fill="currentColor"></path></svg>
-                                <span className="text-muted-foreground font-mono truncate max-w-60">
+                                <span className="text-muted-foreground font-mono truncate max-w-28 md:max-w-60" title={currentCwd || undefined}>
                                     {currentCwd || 'No folder open'}
                                 </span>
                             </div>
                         </div>
 
-                        <div className="flex items-center gap-3 [-webkit-app-region:no-drag] shrink-0">
+                        <div className="flex items-center gap-2 [-webkit-app-region:no-drag] shrink-0">
                             <button
                                 onClick={handleSelectDirectory}
                                 className="inline-flex h-7 items-center justify-center gap-1.5 whitespace-nowrap rounded-full px-2.5 font-semibold transition-colors outline-none border border-border bg-background/70 text-foreground shadow-none hover:bg-foreground/5 text-xs"
@@ -1042,10 +1051,11 @@ export default function Home() {
                             </button>
 
                             {/* Electron Window Actions */}
-                            <div className="flex items-center gap-1.5 border-l border-border/60 pl-2">
+                            <div className="hidden md:flex items-center gap-1.5 border-l border-border/60 pl-2">
                                 <Button
                                     variant="ghost"
                                     size="icon-sm"
+                                    aria-label="Minimize window"
                                     onClick={() => (window as any).electronAPI?.windowMinimize()}
                                     className="text-muted-foreground hover:text-foreground hover:bg-white/5 transition-colors focus:outline-none"
                                 >
@@ -1054,6 +1064,7 @@ export default function Home() {
                                 <Button
                                     variant="ghost"
                                     size="icon-sm"
+                                    aria-label="Toggle maximize window"
                                     onClick={() => (window as any).electronAPI?.windowToggleMaximize()}
                                     className="text-muted-foreground hover:text-foreground hover:bg-white/5 transition-colors focus:outline-none"
                                 >
@@ -1066,6 +1077,7 @@ export default function Home() {
                                 <Button
                                     variant="ghost"
                                     size="icon-sm"
+                                    aria-label="Close window"
                                     onClick={() => (window as any).electronAPI?.windowClose()}
                                     className="text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition-colors focus:outline-none"
                                 >
@@ -1077,7 +1089,7 @@ export default function Home() {
 
                     {/* Main Content split columns */}
                     <section className="min-w-0 min-h-0 flex-1 overflow-hidden text-foreground">
-                        <div className="grid h-full min-h-0 min-w-0" style={{ gridTemplateColumns: diffPanelOpen ? "1fr 8px 450px" : "1fr" }}>
+                        <div className="grid h-full min-h-0 min-w-0" style={{ gridTemplateColumns: diffPanelOpen ? "minmax(0, 1fr) 8px min(450px, 45%)" : "minmax(0, 1fr)" }}>
                             
                             {/* CHAT AREA (Grid Column 1) */}
                             <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-background relative">
@@ -1090,14 +1102,14 @@ export default function Home() {
                                 {/* Chat Messages container */}
                                 <div className="flex-1 overflow-hidden relative z-10 w-full">
                                     <Conversation className="h-full">
-                                        <ConversationContent className="px-6 py-8 gap-1">
+                                        <ConversationContent className="px-3 md:px-6 py-8 gap-1">
                                             {blocks.length === 0 ? (
-                                                <div className="py-24 flex flex-col gap-5 relative px-8 max-w-3xl mx-auto">
+                                                <div className="py-12 md:py-24 flex flex-col gap-5 relative px-3 md:px-8 w-full min-w-0 max-w-3xl mx-auto">
                                                     <div className="absolute inset-0 bg-black/60 blur-3xl pointer-events-none rounded-3xl" />
                                                     <div className="relative z-10 flex flex-col gap-5">
                                                         <div>
                                                             <div className="flex items-center gap-2 group justify-between">
-                                                                <h1 className="font-semibold text-xl md:text-2xl text-white" suppressHydrationWarning>{welcomeMessage}</h1>
+                                                                <h1 className="min-w-0 font-semibold text-xl md:text-2xl text-white" suppressHydrationWarning>{welcomeMessage}</h1>
                                                                 {process.env.NODE_ENV === 'development' && (
                                                                     <div>
                                                                         <Button
@@ -1126,7 +1138,7 @@ export default function Home() {
                                                         <Button
                                                             variant="outline"
                                                             onClick={handleSelectDirectory}
-                                                            className="w-full flex items-center gap-2 px-3 py-2 text-xs font-medium text-zinc-300 hover:text-white hover:bg-white/10 rounded-md transition-colors border border-white/10 bg-black/20 backdrop-blur-md"
+                                                            className="w-full min-w-0 flex items-center gap-2 px-3 py-2 text-xs font-medium text-zinc-300 hover:text-white hover:bg-white/10 rounded-md transition-colors border border-white/10 bg-black/20 backdrop-blur-md"
                                                         >
                                                             <Folder weight="bold" className="w-4 h-4" />
                                                             <span className="truncate">{currentCwd ? currentCwd.split(/[\\/]/).pop() : 'Open Folder...'}</span>
@@ -1148,9 +1160,19 @@ export default function Home() {
                                                                                             ? "bg-white/20"
                                                                                             : "hover:bg-white/10"
                                                                                             }`}
+                                                                                        role="button"
+                                                                                        tabIndex={0}
+                                                                                        aria-disabled={streaming}
+                                                                                        onKeyDown={e => {
+                                                                                            if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                                                                                                e.preventDefault();
+                                                                                                void loadSession(session.id);
+                                                                                            }
+                                                                                        }}
+                                                                                        title={session.threadName || session.displayName || session.id}
                                                                                         onClick={() => loadSession(session.id)}
                                                                                     >
-                                                                                        <div className="flex flex-col gap-0.5 truncate w-full pr-2">
+                                                                                        <div className="flex min-w-0 flex-col gap-0.5 truncate w-full pr-2">
                                                                                             <div className="flex items-center gap-2">
                                                                                                 <ChatTeardrop weight={sessionId === session.id ? "fill" : "regular"} className={`w-3.5 h-3.5 shrink-0 ${sessionId === session.id ? "text-white" : "text-zinc-400"}`} />
                                                                                                 <span className={`truncate text-sm ${sessionId === session.id ? "text-white font-medium" : "text-zinc-300"}`}>{session.displayName || session.id}</span>
@@ -1306,7 +1328,7 @@ export default function Home() {
                                 </div>
 
                                 {/* Bottom Chat Input Form */}
-                                <div className="shrink-0 p-6 bg-black/90 rounded-2xl relative z-10 w-full">
+                                <div className="shrink-0 p-3 md:p-6 bg-black/90 rounded-2xl relative z-10 w-full">
                                     <div className="max-w-3xl mx-auto relative group">
                                         {blocks.length > 0 && (
                                             <TodoList
@@ -1492,6 +1514,7 @@ export default function Home() {
                                         <PromptInput onSubmit={({ text }) => { if (!streaming) { setInput(text); onSubmit(text); } }}>
                                             <PromptInputBody className="relative has-disabled:opacity-100 disabled:opacity-100">
                                                 <PromptInputTextarea
+                                                    aria-label="Message Parallax"
                                                     value={input}
                                                     onChange={e => setInput(e.target.value)}
                                                     onKeyDown={e => {
@@ -1567,7 +1590,7 @@ export default function Home() {
                                                         </DropdownMenuContent>
                                                     </DropdownMenu>
                                                     <ModelSelector open={modelSelectorOpen} onOpenChange={setModelSelectorOpen}>
-                                                        <ModelSelectorTrigger className="flex items-center gap-2 px-3 py-1.5 border border-border/40 hover:bg-white/5 rounded-md transition-colors cursor-pointer outline-none max-w-50">
+                                                        <ModelSelectorTrigger aria-label="Select model" className="flex items-center gap-2 px-3 py-1.5 border border-border/40 hover:bg-white/5 rounded-md transition-colors cursor-pointer outline-none max-w-50">
                                                             <ModelSelectorLogo provider={selectedModel.provider.replace("ollama", "ollama-cloud")} />
                                                             <ModelSelectorName>{selectedModel.label}</ModelSelectorName>
                                                         </ModelSelectorTrigger>
@@ -1615,13 +1638,13 @@ export default function Home() {
                                         </PromptInput>
                                     </div>
 
-                                    <div className="mt-2 flex justify-between max-w-3xl mx-auto w-full">
+                                    <div className="mt-2 flex flex-wrap justify-between max-w-3xl mx-auto w-full">
                                         <span
                                             className={cn(
                                                 "flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-zinc-500 transition-colors"
                                             )}
                                         >
-                                            <span>{yoloMode ? "Auto-accepting edits" : "Alt+Y to accept edits"}</span>
+                                            <span>Tool approval required</span>
                                         </span>
                                         <span
                                             className={cn(

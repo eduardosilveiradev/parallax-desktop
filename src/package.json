@@ -6,12 +6,15 @@
 	"author": "Parallax Team",
 	"main": "dist/main.js",
 	"scripts": {
-		"dev": "tsc && electron .",
-		"build": "tsc",
+		"dev": "pnpm build && electron .",
+		"build": "tsc && node -e \"for (const f of ['bridge.cjs', 'python-backend.cjs']) require('node:fs').copyFileSync(f, 'dist/'+f)\"",
 		"copy:daemon": "xcopy /E /I /Y ..\\..\\parallax-cli\\dist daemon\\dist && copy ..\\..\\parallax-cli\\package.json daemon\\package.json",
 		"install:daemon": "cd daemon && set CI=true && pnpm install --no-frozen-lockfile",
 		"copy:web": "xcopy /E /I /Y ..\\web\\out web-out",
-		"build:package": "pnpm build && pnpm copy:daemon && pnpm install:daemon && pnpm copy:web && npx electron-builder"
+		"build:package": "pnpm build && pnpm copy:daemon && pnpm install:daemon && pnpm copy:web && npx electron-builder",
+		"dev:bridge": "node bridge.cjs",
+		"test:bridge": "node --test bridge.test.cjs",
+		"bridge": "node bridge.cjs"
 	},
 	"build": {
 		"appId": "com.parallax.desktop",
@@ -23,7 +26,7 @@
 				"repo": "parallax-desktop"
 			}
 		],
-		"copyright": "Copyright © 2026 Parallax",
+		"copyright": "Copyright \u00a9 2026 Parallax",
 		"directories": {
 			"output": "../dist",
 			"buildResources": "assets"
@@ -31,7 +34,9 @@
 		"files": [
 			"dist/**/*",
 			"prenextview/**/*",
-			"web-out/**/*"
+			"web-out/**/*",
+			"bridge.cjs",
+			"python-backend.cjs"
 		],
 		"extraResources": [
 			{
@@ -73,6 +78,7 @@
 		"typescript": "^5.0.0"
 	},
 	"dependencies": {
-		"electron-updater": "^6.8.3"
+		"electron-updater": "^6.8.3",
+		"ws": "^8.18.0"
 	}
 }

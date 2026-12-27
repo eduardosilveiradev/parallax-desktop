@@ -4,19 +4,47 @@ This is the front-end for the Parallax AI agent. It hooks into the local `parall
 
 We built this because terminal output gets messy when agents start executing huge file diffs and deep reasoning chains. The web UI gives you collapsible reasoning blocks, side-by-side file patching, and session management, all wrapped in a brutalist, data-first aesthetic.
 
-## Getting Started
+## Testing with the Codex CLI
 
-You need the `parallax-cli` backend running first. If you don't have that up, the UI won't have anything to connect to.
+The desktop app can connect to the Python `parallax-cli-2` backend, including
+its Codex provider. Use the CLI checkout containing the Codex support changes.
+The older TypeScript `parallax-cli` daemon is not used by this development path.
 
-Once your daemon is running, start the Electron app:
+You need Node.js 22+, pnpm, Python 3.11+, and Codex CLI 0.180.0 or newer.
+Sign in once with `codex login`. Install the Python CLI's dependencies in its
+own virtual environment:
 
-```bash
-pnpm dev
+```sh
+cd /path/to/parallax-cli-2
+uv venv
+uv pip install -e .
 ```
 
-We're working on a packaged executable.
+Then, from this desktop checkout:
 
-Open `http://localhost:3000`. It will automatically connect to the backend's Server-Sent Events (SSE) stream.
+```sh
+pnpm install --frozen-lockfile
+export PARALLAX_CLI_DIR=/path/to/parallax-cli-2
+export PARALLAX_PROVIDER=codex
+pnpm dev:web
+```
+
+Open `http://localhost:3000` to test the desktop interface in a browser.
+`pnpm dev:web` starts both the web app and the desktop bridge on loopback.
+For the Electron window, run `pnpm dev` with the same environment instead.
+`PARALLAX_PYTHON` can override the Python executable; by default the bridge uses
+the CLI checkout's `.venv/bin/python` (`.venv/Scripts/python.exe` on Windows).
+The `codex` executable must be on `PATH`.
+
+The bridge keeps the Python server's authentication token outside the renderer.
+Tools that can change files or run commands ask for approval before execution.
+Stop cancels the active turn. Saved threads stay in the selected workspace's
+Parallax storage. In a browser, Open asks for an absolute folder path; Electron
+uses the native folder picker.
+
+The model picker uses Codex's configured default rather than the old Gemini
+model list. Packaged installers still need a separate Python runtime distribution;
+this setup is for development and local testing.
 
 ## What's actually in here
 
