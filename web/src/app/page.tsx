@@ -391,6 +391,7 @@ export default function Home() {
                 if (hist.todos) {
                     setTodos(hist.todos);
                 }
+                if (hist.running) void attachToRun(initialSessionId, hist);
 
                 try {
                     const [models, modelsDevRes] = await Promise.all([
@@ -508,6 +509,7 @@ export default function Home() {
             if (hist.mode) setMode(hist.mode);
             if (hist.todos) setTodos(hist.todos);
             if (hist.cwd) setCurrentCwd(hist.cwd);
+            if (hist.running) void attachToRun(id, hist);
         }
         if (typeof window !== 'undefined') {
             window.history.replaceState(null, '', `?session=${id}`);
@@ -562,6 +564,8 @@ export default function Home() {
     const stopGeneration = () => {
         const run = sessionId ? runsRef.current[sessionId] : undefined;
         if (!sessionId || !run) return;
+        // Dropping the stream no longer stops the run, so say so.
+        fetch(`${API_URL}/sessions/${sessionId}/stop`, { method: 'POST' }).catch(console.error);
         run.controller.abort();
         endRun(sessionId, run);
     };
@@ -621,17 +625,29 @@ export default function Home() {
             cwd: currentCwd || availableSessions.find(s => s.id === sessionId)?.cwd,
             rateLimit: null
         };
+        setBlocks(run.blocks);
+        await followRun(sessionId, run, () => fetch(`${API_URL}/prompt`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ prompt: sendUserText, sessionId, model: selectedModel.id, yolo: yoloMode, mode: mode, cwd: run.cwd, username, detach: true }),
+            signal: controller.signal
+        }));
+    };
+
+    // Picks up a run that another window started and that is still going.
+    const attachToRun = (id: string, { blocks, todos, mode, cwd }: Pick<Run, 'blocks' | 'todos' | 'mode' | 'cwd'>) => {
+        if (runsRef.current[id]) return;
+        const controller = new AbortController();
+        const run: Run = { controller, blocks, todos, mode, cwd, rateLimit: null };
+        return followRun(id, run, () => fetch(`${API_URL}/sessions/${id}/events`, { signal: controller.signal }));
+    };
+
+    const followRun = async (sessionId: string, run: Run, open: () => Promise<Response>) => {
         runsRef.current[sessionId] = run;
         setRunningSessions(prev => [...prev, sessionId]);
-        setBlocks(run.blocks);
 
         try {
-            const res = await fetch(`${API_URL}/prompt`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ prompt: sendUserText, sessionId, model: selectedModel.id, yolo: yoloMode, mode: mode, cwd: run.cwd, username }),
-                signal: controller.signal
-            });
+            const res = await open();
 
             if (!res.ok || !res.body) throw new Error("Stream failed");
 
@@ -663,10 +679,14 @@ export default function Home() {
 
                 if (events.length > 0) {
                     console.log("Processing batch of SSE events:", events);
-                    const newBlocks = [...run.blocks];
+                    let newBlocks = [...run.blocks];
 
                     for (const data of events) {
-                        if (data.type === 'text-delta') {
+                        if (data.type === 'snapshot') {
+                            newBlocks = data.blocks;
+                            updateThread(sessionId, { todos: data.todos, mode: data.mode });
+                        }
+                        else if (data.type === 'text-delta') {
                             const idx = newBlocks.findIndex(b => b.id === data.id);
                             if (idx >= 0) {
                                 const b = newBlocks[idx];

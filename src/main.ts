@@ -157,6 +157,7 @@ app.whenReady().then(async () => {
     app.on('activate', () => {
         if (BrowserWindow.getAllWindows().length === 0) {
             createWindow();
+            mainWindow?.loadURL(isDev ? 'http://localhost:3000' : 'app://localhost/index.html');
         }
     });
 });
@@ -175,26 +176,29 @@ function killDaemon() {
     }
 }
 
+// Asks the server to leave. While the agent is working it answers 409 and stays, so the run goes on
+// without the app and the next start finds it again.
+async function releaseDaemon() {
+    const res = await net.fetch('http://localhost:3555/shutdown', { method: 'POST' }).catch(() => null);
+    if (!res?.ok && res?.status !== 409) killDaemon();
+}
+
 app.on('window-all-closed', () => {
-    if (process.platform !== 'darwin') {
-        killDaemon();
+    if (process.platform !== 'darwin') app.quit();
+});
+
+let released = false;
+app.on('will-quit', (event) => {
+    if (released) return;
+    event.preventDefault();
+    void releaseDaemon().finally(() => {
+        released = true;
         app.quit();
-    }
+    });
 });
 
-app.on('will-quit', () => {
-    killDaemon();
-});
-
-process.on('SIGINT', () => {
-    killDaemon();
-    process.exit(0);
-});
-
-process.on('SIGTERM', () => {
-    killDaemon();
-    process.exit(0);
-});
+process.on('SIGINT', () => app.quit());
+process.on('SIGTERM', () => app.quit());
 
 // Basic IPC for window controls (since it's frameless, we need minimize/maximize/close)
 ipcMain.on('window-minimize', () => {
