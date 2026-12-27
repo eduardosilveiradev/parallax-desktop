@@ -7,7 +7,7 @@ import { Shimmer } from "./ai-elements/shimmer";
 import { Reasoning, ReasoningContent, ReasoningTrigger } from "./ai-elements/reasoning";
 import { Atom, ClockIcon } from "@phosphor-icons/react";
 import { getToolLabel, Tool, ToolContent, ToolHeader, ToolInput, ToolOutput, ToolIcon } from "./ai-elements/tool";
-import { DiffViewer } from "./ai-elements/diff-viewer";
+import { EditDiff } from "./ai-elements/diff-viewer";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
 
@@ -117,11 +117,7 @@ export function WorkGroup({ group, streaming, isLast, onApprove, onReject, onSub
                                                 <ToolInput input={b.call.args} name={b.call.name.replace(/_/g, '')} />
 
                                                 {['replacefilecontent', 'multireplacefilecontent', 'replace_file_content', 'multi_replace_file_content'].includes(b.call.name.toLowerCase()) && (
-                                                    <DiffViewer
-                                                        targetFile={b.call.args.TargetFile}
-                                                        targetContent={b.call.args.TargetContent}
-                                                        replacementContent={b.call.args.ReplacementContent}
-                                                        patch={b.call.result?.diff} />
+                                                    <EditDiff args={b.call.args} patch={b.call.result?.diff} />
                                                 )}
 
                                                 {!isDone && b.awaitConfirm && (

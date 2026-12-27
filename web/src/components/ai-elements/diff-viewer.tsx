@@ -22,9 +22,11 @@ export function DiffViewer({ patch, targetFile, targetContent, replacementConten
         }
     }
 
-    if (diffLines.length === 0) return null;
+    const firstHunk = diffLines.findIndex(l => l.startsWith('@@'));
+    if (firstHunk < 0) return null;
 
-    const filtered = diffLines.filter(l => !l.startsWith('===') && !l.startsWith('---') && !l.startsWith('+++') && !l.startsWith('Index:') && l.trim() !== '\\ No newline at end of file');
+    // The file names come before the first hunk. After it, `--- x` is a removed line that says `-- x`.
+    const filtered = diffLines.slice(firstHunk).filter(l => l.trim() !== '\\ No newline at end of file');
 
     let oldLine = 0;
     let newLine = 0;
@@ -98,4 +100,40 @@ export function DiffViewer({ patch, targetFile, targetContent, replacementConten
             })}
         </div>
     );
+}
+
+interface Chunk {
+    TargetContent?: string;
+    ReplacementContent?: string;
+    StartLine?: number;
+    EndLine?: number;
+    AllowMultiple?: boolean;
+}
+
+/** What an edit will change, or what it changed once there is a patch. */
+export function EditDiff({ args, patch }: { args?: Chunk & { TargetFile?: string; ReplacementChunks?: Chunk[] }; patch?: string }) {
+    const chunks = args?.ReplacementChunks;
+    if (patch || !Array.isArray(chunks)) {
+        return (
+            <>
+                {!patch && args?.AllowMultiple && <ChunkNote>Every place in the file where this is found</ChunkNote>}
+                <DiffViewer targetFile={args?.TargetFile} targetContent={args?.TargetContent} replacementContent={args?.ReplacementContent} patch={patch} />
+            </>
+        );
+    }
+    return chunks.map((chunk, index) => (
+        <div key={index} className="mt-3">
+            <ChunkNote>{describe(chunk ?? {}, index, chunks.length)}</ChunkNote>
+            <DiffViewer targetFile={args?.TargetFile} targetContent={chunk?.TargetContent} replacementContent={chunk?.ReplacementContent} />
+        </div>
+    ));
+}
+
+function describe({ StartLine, EndLine, AllowMultiple }: Chunk, index: number, count: number) {
+    const lines = StartLine && EndLine ? `, in lines ${StartLine} to ${EndLine}` : StartLine ? `, from line ${StartLine}` : EndLine ? `, up to line ${EndLine}` : '';
+    return `Change ${index + 1} of ${count}${lines}${AllowMultiple ? ', every place where this is found' : ''}`;
+}
+
+function ChunkNote({ children }: { children: React.ReactNode }) {
+    return <div className="text-muted-foreground text-xs">{children}</div>;
 }
